@@ -192,7 +192,10 @@ def test_nesting_opposite_mode_on_same_thread_raises_instead_of_deadlocking():
     queue = ctx.Queue()
     proc = ctx.Process(target=_nest_opposite_modes_in_subprocess, args=(queue,))
     proc.start()
-    proc.join(timeout=5)
+    # A spawned child re-imports this module (huggingface_hub + transformers),
+    # which alone takes several seconds on Windows, so the bound must cover
+    # interpreter startup and not just the nested call.
+    proc.join(timeout=60)
 
     if proc.is_alive():
         proc.terminate()
