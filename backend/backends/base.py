@@ -88,16 +88,18 @@ def is_model_cached(
         if not snapshots_dir.exists():
             return False
 
+        # Path.exists() follows symlinks, so snapshot links whose blob is
+        # missing (interrupted download, pruned cache) don't count as cached.
         if required_files:
             # Check that every required filename exists somewhere in snapshots
             for fname in required_files:
-                if not any(snapshots_dir.rglob(fname)):
+                if not any(p.exists() for p in snapshots_dir.rglob(fname)):
                     return False
             return True
 
         # Check that at least one weight file exists
         for ext in weight_extensions:
-            if any(snapshots_dir.rglob(f"*{ext}")):
+            if any(p.exists() for p in snapshots_dir.rglob(f"*{ext}")):
                 return True
 
         logger.debug(f"No model weights found for {hf_repo}")

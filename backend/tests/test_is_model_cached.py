@@ -74,3 +74,17 @@ def test_genuinely_in_progress_download_is_not_cached(tmp_path, monkeypatch):
     (snapshots_dir / "config.json").write_text("{}")
 
     assert is_model_cached(repo) is False
+
+
+def test_dangling_weight_symlink_is_not_cached(tmp_path, monkeypatch):
+    import huggingface_hub.constants as hf_constants
+
+    monkeypatch.setattr(hf_constants, "HF_HUB_CACHE", str(tmp_path))
+
+    repo = "org/model"
+    _, blobs_dir, snapshots_dir = _make_repo_cache(tmp_path, repo)
+
+    (snapshots_dir / "model.safetensors").symlink_to(blobs_dir / "missing")
+
+    assert is_model_cached(repo) is False
+    assert is_model_cached(repo, required_files=["model.safetensors"]) is False
