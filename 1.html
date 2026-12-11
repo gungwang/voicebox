@@ -1,0 +1,506 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Flight Shooter</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            background: #0a0a12;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            min-height: 100vh;
+            font-family: 'Segoe UI', system-ui, sans-serif;
+        }
+        #gameContainer {
+            position: relative;
+            width: 800px;
+            height: 450px;
+            border: 2px solid #333;
+            border-radius: 8px;
+            overflow: hidden;
+            box-shadow: 0 0 30px rgba(88, 101, 242, 0.3);
+        }
+        canvas {
+            display: block;
+            background: radial-gradient(ellipse at center, #1a1a2e 0%, #0a0a12 100%);
+        }
+        #ui {
+            position: absolute;
+            top: 0;
+            left: 0;
+            right: 0;
+            padding: 12px 20px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            background: linear-gradient(to bottom, rgba(0,0,0,0.7), transparent);
+            color: #fff;
+            font-weight: bold;
+            z-index: 10;
+        }
+        .stat { font-size: 18px; }
+        #healthBar {
+            width: 140px;
+            height: 16px;
+            background: #2a2a3a;
+            border-radius: 8px;
+            overflow: hidden;
+            margin: 0 15px;
+        }
+        #healthFill {
+            height: 100%;
+            width: 100%;
+            background: linear-gradient(90deg, #e74c3c, #f39c12, #2ecc71);
+            transition: width 0.2s;
+        }
+        #overlay {
+            position: absolute;
+            top: 0; left: 0; right: 0; bottom: 0;
+            background: rgba(0, 0, 0, 0.75);
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            color: #fff;
+            z-index: 20;
+        }
+        #overlay.hidden { display: none; }
+        h1 {
+            font-size: 42px;
+            margin-bottom: 12px;
+            background: linear-gradient(135deg, #667eea, #764ba2);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+            text-shadow: 0 0 40px rgba(102, 126, 234, 0.5);
+        }
+        p { font-size: 16px; color: #aaa; margin-bottom: 24px; }
+        .btn {
+            padding: 14px 36px;
+            font-size: 18px;
+            font-weight: bold;
+            color: #fff;
+            background: linear-gradient(135deg, #667eea, #764ba2);
+            border: none;
+            border-radius: 30px;
+            cursor: pointer;
+            transition: transform 0.2s, box-shadow 0.2s;
+            box-shadow: 0 4px 20px rgba(102, 126, 234, 0.4);
+        }
+        .btn:hover { transform: scale(1.05); box-shadow: 0 6px 25px rgba(102, 126, 234, 0.6); }
+        #finalScore { font-size: 28px; margin-bottom: 8px; color: #f1c40f; }
+        .controls {
+            margin-top: 20px;
+            font-size: 14px;
+            color: #777;
+            text-align: center;
+        }
+        kbd {
+            background: #2a2a3a;
+            padding: 3px 8px;
+            border-radius: 4px;
+            font-family: monospace;
+            border: 1px solid #444;
+        }
+    </style>
+</head>
+<body>
+    <div id="gameContainer">
+        <canvas id="gameCanvas" width="800" height="450"></canvas>
+        
+        <div id="ui">
+            <div class="stat">SCORE: <span id="score">0</span></div>
+            <div id="healthBar"><div id="healthFill"></div></div>
+            <div class="stat">WAVE: <span id="wave">1</span></div>
+        </div>
+        
+        <div id="overlay">
+            <h1>🚀 FLIGHT SHOOTER</h1>
+            <p>Defend the stars! Shoot the enemies before they hit you.</p>
+            <button class="btn" id="startBtn">START GAME</button>
+            <div class="controls">
+                <kbd>←</kbd> <kbd>↑</kbd> <kbd>↓</kbd> <kbd>→</kbd> Move &nbsp;|&nbsp; 
+                <kbd>SPACE</kbd> Shoot &nbsp;|&nbsp; 
+                <kbd>ESC</kbd> Pause
+            </div>
+        </div>
+    </div>
+
+    <script>
+        // Game state
+        const canvas = document.getElementById('gameCanvas');
+        const ctx = canvas.getContext('2d');
+        const overlay = document.getElementById('overlay');
+        const scoreEl = document.getElementById('score');
+        const waveEl = document.getElementById('wave');
+        const healthFill = document.getElementById('healthFill');
+        const startBtn = document.getElementById('startBtn');
+        
+        let running = false;
+        let paused = false;
+        let lastTime = 0;
+        
+        // Player
+        const player = {
+            x: 400,
+            y: 200,
+            radius: 18,
+            speed: 4,
+            color: '#3498db',
+            health: 100,
+            maxHealth: 100,
+            cooldown: 0
+        };
+        
+        // Arrays
+        let bullets = [];
+        let enemies = [];
+        let particles = [];
+        let stars = [];
+        
+        // Game variables
+        let score = 0;
+        let wave = 1;
+        let waveTimer = 0;
+        let waveSpawnRate = 1200;
+        
+        // Initialize stars
+        for (let i = 0; i < 150; i++) {
+            stars.push({
+                x: Math.random() * canvas.width,
+                y: Math.random() * canvas.height,
+                radius: Math.random() * 1.5 + 0.5,
+                speed: Math.random() * 0.5 + 0.2
+            });
+        }
+        
+        // Input
+        const keys = {};
+        document.addEventListener('keydown', e => {
+            keys[e.code] = true;
+            if (e.code === 'Space' && !e.repeat) {
+                shoot();
+            }
+            if (e.code === 'KeyP') togglePause();
+        });
+        document.addEventListener('keyup', e => keys[e.code] = false);
+        
+        // Actions
+        function shoot() {
+            if (player.cooldown > 0) return;
+            bullets.push({
+                x: player.x,
+                y: player.y - player.radius,
+                vx: 0,
+                vy: -12,
+                radius: 5
+            });
+            player.cooldown = 12;
+            createParticles(player.x, player.y - player.radius, '#fff', 3);
+        }
+        
+        function togglePause() {
+            if (!running) return;
+            paused = !paused;
+            if (!paused) {
+                lastTime = performance.now();
+                requestAnimationFrame(loop);
+            }
+        }
+        
+        function gameOver() {
+            running = false;
+            paused = false;
+            overlay.classList.remove('hidden');
+            startBtn.textContent = 'PLAY AGAIN';
+            document.querySelector('#overlay h1').textContent = '🏁 GAME OVER';
+            document.querySelector('#overlay p').textContent = `Final Score: ${score}`;
+        }
+        
+        // Create explosion
+        function createParticles(x, y, color, count = 12) {
+            for (let i = 0; i < count; i++) {
+                const angle = Math.random() * Math.PI * 2;
+                const speed = Math.random() * 4 + 2;
+                particles.push({
+                    x, y,
+                    vx: Math.cos(angle) * speed,
+                    vy: Math.sin(angle) * speed,
+                    radius: Math.random() * 3 + 2,
+                    alpha: 1,
+                    color: color
+                });
+            }
+        }
+        
+        function spawnEnemy() {
+            const side = Math.floor(Math.random() * 4);
+            let x, y, vx, vy;
+            const speed = (Math.random() * 1.5 + 1.5) * (1 + (wave - 1) * 0.1);
+            const radius = 16;
+            
+            switch(side) {
+                case 0: x = Math.random() * canvas.width; y = -radius; vx = 0; vy = speed; break;
+                case 1: x = canvas.width + radius; y = Math.random() * canvas.height; vx = -speed; vy = 0; break;
+                case 2: x = Math.random() * canvas.width; y = canvas.height + radius; vx = 0; vy = -speed; break;
+                case 3: x = -radius; y = Math.random() * canvas.height; vx = speed; vy = 0; break;
+            }
+            
+            const type = Math.random();
+            const color = type < 0.5 ? '#e74c3c' : (type < 0.7 ? '#f39c12' : '#9b59b6');
+            
+            enemies.push({ x, y, vx, vy, radius, color, hp: Math.floor(1 + wave / 2) });
+        }
+        
+        // Update
+        function update(dt) {
+            if (paused) return;
+            
+            // Player movement
+            let dx = 0, dy = 0;
+            if (keys['ArrowLeft']) dx = -1;
+            if (keys['ArrowRight']) dx = 1;
+            if (keys['ArrowUp']) dy = -1;
+            if (keys['ArrowDown']) dy = 1;
+            player.x += dx * player.speed;
+            player.y += dy * player.speed;
+            player.x = Math.max(player.radius, Math.min(canvas.width - player.radius, player.x));
+            player.y = Math.max(player.radius, Math.min(canvas.height - player.radius, player.y));
+            player.cooldown = Math.max(0, player.cooldown - dt);
+            
+            // Bullets
+            for (let i = bullets.length - 1; i >= 0; i--) {
+                const b = bullets[i];
+                b.x += b.vx;
+                b.y += b.vy;
+                if (b.x < 0 || b.x > canvas.width || b.y < 0 || b.y > canvas.height) {
+                    bullets.splice(i, 1);
+                }
+            }
+            
+            // Enemies
+            for (let i = enemies.length - 1; i >= 0; i--) {
+                const e = enemies[i];
+                e.x += e.vx;
+                e.y += e.vy;
+                
+                // Collision with player
+                const dx = player.x - e.x;
+                const dy = player.y - e.y;
+                const dist = Math.hypot(dx, dy);
+                if (dist < player.radius + e.radius) {
+                    player.health -= 20;
+                    createParticles(player.x, player.y, '#e74c3c', 15);
+                    enemies.splice(i, 1);
+                    if (player.health <= 0) gameOver();
+                    continue;
+                }
+                
+                // Collision with bullets
+                for (let j = bullets.length - 1; j >= 0; j--) {
+                    const b = bullets[j];
+                    const bdx = player.x - e.x;
+                    const bdy = player.y - e.y;
+                    const bdist = Math.hypot(bdx, bdy);
+                    if (bdist < e.radius + b.radius) {
+                        createParticles(e.x, e.y, e.color, 10);
+                        bullets.splice(j, 1);
+                        e.hp--;
+                        if (e.hp <= 0) {
+                            enemies.splice(i, 1);
+                            score += 100;
+                            createParticles(e.x, e.y, '#f1c40f', 20);
+                        }
+                        break;
+                    }
+                }
+            }
+            
+            // Particles
+            for (let i = particles.length - 1; i >= 0; i--) {
+                const p = particles[i];
+                p.x += p.vx;
+                p.y += p.vy;
+                p.vx *= 0.95;
+                p.vy *= 0.95;
+                p.alpha -= dt * 0.015;
+                if (p.alpha <= 0) particles.splice(i, 1);
+            }
+            
+            // Stars
+            stars.forEach(s => {
+                s.x += s.speed;
+                if (s.x > canvas.width) s.x = 0;
+            });
+            
+            // Wave logic
+            waveTimer += dt;
+            if (waveTimer > waveSpawnRate) {
+                spawnEnemy();
+                waveTimer = 0;
+                if (enemies.length === 0 && wave > 1) {
+                    wave++;
+                    waveSpawnRate = Math.max(600, waveSpawnRate - 80);
+                }
+            }
+            
+            scoreEl.textContent = score;
+            waveEl.textContent = wave;
+            healthFill.style.width = `${Math.max(0, player.health)}%`;
+        }
+        
+        // Draw
+        function draw() {
+            // Clear
+            ctx.fillStyle = '#0a0a12';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            
+            // Stars
+            ctx.fillStyle = '#fff';
+            stars.forEach(s => {
+                ctx.globalAlpha = s.radius / 2;
+                ctx.beginPath();
+                ctx.arc(s.x, s.y, s.radius, 0, Math.PI * 2);
+                ctx.fill();
+            });
+            ctx.globalAlpha = 1;
+            
+            // Player
+            ctx.fillStyle = player.color;
+            ctx.beginPath();
+            ctx.arc(player.x, player.y, player.radius, 0, Math.PI * 2);
+            ctx.fill();
+            
+            // Engine glow
+            ctx.fillStyle = '#f39c12';
+            ctx.beginPath();
+            ctx.arc(player.x - 8, player.y + 4, 5, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.beginPath();
+            ctx.arc(player.x + 8, player.y + 4, 5, 0, Math.PI * 2);
+            ctx.fill();
+            
+            // Bullets
+            ctx.fillStyle = '#2ecc71';
+            bullets.forEach(b => {
+                ctx.beginPath();
+                ctx.arc(b.x, b.y, b.radius, 0, Math.PI * 2);
+                ctx.fill();
+            });
+            
+            // Enemies
+            enemies.forEach(e => {
+                ctx.fillStyle = e.color;
+                ctx.beginPath();
+                ctx.arc(e.x, e.y, e.radius, 0, Math.PI * 2);
+                ctx.fill();
+                
+                // HP bar
+                ctx.fillStyle = '#e74c3c';
+                ctx.fillRect(e.x - 12, e.y - e.radius - 8, 24, 4);
+                ctx.fillStyle = '#2ecc71';
+                ctx.fillRect(e.x - 12, e.y - e.radius - 8, 24 * (e.hp / e.maxHealth), 4);
+            });
+            
+            // Particles
+            particles.forEach(p => {
+                ctx.globalAlpha = p.alpha;
+                ctx.fillStyle = p.color;
+                ctx.beginPath();
+                ctx.arc(p.x, p.y, p.radius, 0, Math.PI * 2);
+                ctx.fill();
+            });
+            ctx.globalAlpha = 1;
+        }
+        
+        // Game loop
+        function loop() {
+            if (!running || paused) return;
+            const now = performance.now();
+            const dt = (now - lastTime) / 1000;
+            lastTime = now;
+            update(dt);
+            draw();
+            requestAnimationFrame(loop);
+        }
+        
+        // Start button
+        startBtn.addEventListener('click', () => {
+            if (running) return;
+            running = true;
+            overlay.classList.add('hidden');
+            lastTime = performance.now();
+            requestAnimationFrame(loop);
+        });
+        
+        // Initial draw
+        draw();
+    </script>
+
+
+For an Arc A770 on Windows 11 you are on the `strata-inkling` Windows native path. The Linux-only `strata` Qwen engine is not tested natively on Windows, `engine/src/inkling2` is.
+
+### Prerequisites
+
+* Windows 11 Pro Insider Preview 26H2 – discrete GPU is supported
+* Intel oneAPI 2026.1 or newer – DPC++ compiler `icx` / `icpx`
+* Visual Studio 2022 Build Tools with C++ workload, Ninja
+* `ONEAPI_DEVICE_SELECTOR=level_zero:gpu` will be required at run time
+
+Install oneAPI, then open a Developer Command Prompt for VS2022 and run `setvars.bat` so `icx` is on PATH.
+
+### Build `strata-inkling` for Alchemist / A770
+
+A770 is Alchemist DG2. On Windows the build uses SYCL targets. Battlemage uses `intel_gpu_bmg_g21` / `intel_gpu_bmg_g31`. For Alchemist the target is `intel_gpu_alchemist` – on some toolchains it appears as `intel_gpu_dg2`. Use one of them and keep `spir64` for generic SPIR-V.
+
+```bat
+git clone https://github.com/Niko1221/Strata.git
+cd Strata
+```
+
+Developer Command Prompt after `setvars.bat`:
+
+```bat
+cmake -S engine\src\inkling2 -B build-sycl-win -G Ninja ^
+  -DCMAKE_BUILD_TYPE=Release ^
+  -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icx ^
+  -DSTRATA_ENABLE_SYCL=ON -DSTRATA_SYCL_NO_ONEMKL=ON ^
+  "-DSTRATA_SYCL_TARGETS=spir64,intel_gpu_alchemist"
+cmake --build build-sycl-win --target strata-inkling
+```
+
+If your oneAPI installation names the device `intel_gpu_dg2`, use that instead:
+
+```bat
+"-DSTRATA_SYCL_TARGETS=spir64,intel_gpu_dg2"
+```
+
+No AOT is required for Alchemist – the engine will JIT compile at first start, ~47 s first run.
+
+### Run
+
+```bat
+set ONEAPI_DEVICE_SELECTOR=level_zero:gpu
+set SYCL_CACHE_PERSISTENT=0
+build-sycl-win\strata-inkling.exe --model <path> --max-context 32768
+```
+
+Notes for your hardware:
+
+* A770 16 GB is Alchemist/i915 class. The small-card config is used automatically. Leave ~1.5 GB free VRAM.
+* Ryzen 7 3700X is Zen2 AVX2 only. That is fine for models with `native_experts.txt` – IQ3_XXS, IQ3_S, NVFP4, Unsloth. An old Q2_0 folder needs AVX-512 and will abort with “this CPU cannot run the expert kernel”.
+* 64 GB RAM is enough for mirroring experts when the model does not fit completely in VRAM.
+* Draft layer MTP is not built for Intel cards, so latency is a little higher than NVIDIA/AMD.
+* Windows 11 Insider Preview 26H2 should still expose Level Zero. Run `sycl-ls` after `ONEAPI_DEVICE_SELECTOR=level_zero:gpu` to confirm the Arc A770 is visible.
+
+If you want the Linux Terminal route you need Linux – the Terminal and `strata launch --backend intel` are Linux only. On Windows you must build `strata-inkling` as above.
+
+Want the exact CMake line for your installed oneAPI version? Tell me the output of `sycl-ls` and `icx --version`.
+
+</body>
+</html>
+
+
