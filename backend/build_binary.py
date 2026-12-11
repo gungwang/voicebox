@@ -22,24 +22,68 @@ def is_apple_silicon():
     return platform.system() == "Darwin" and platform.machine() == "arm64"
 
 
-def build_server(cuda=False):
+def nvrtc_builtins_binaries() -> list[str]:
+    """--add-binary args that bundle NVRTC's builtins library in a Linux CUDA build.
+
+    libnvrtc dlopen()s libnvrtc-builtins at runtime, so PyInstaller's binary
+    dependency analysis never sees it. torch 2.11+ declares its CUDA runtime
+    through the ``cuda-toolkit`` meta package, which the hooks-contrib torch hook
+    does not map to the ``nvidia.*`` hooks that used to collect every library in
+    the wheel. Without it, any kernel torch compiles at runtime (jiterator ops
+    such as ``abs()`` of a complex STFT in Kokoro) fails with "failed to open
+    libnvrtc-builtins.so.12.x" (#1377). It goes in the top-level directory,
+    which the bootloader puts on ``LD_LIBRARY_PATH``, next to libnvrtc.so.12.
+    """
+    import importlib.util
+
+    try:
+        spec = importlib.util.find_spec("nvidia.cuda_nvrtc")
+    except ModuleNotFoundError:
+        spec = None
+    if spec is None:
+        logger.warning("nvidia-cuda-nvrtc is not installed; no NVRTC builtins to bundle")
+        return []
+    lib_dirs = [Path(p) / "lib" for p in (spec.submodule_search_locations or [])]
+    libs = sorted(f for d in lib_dirs if d.is_dir() for f in d.glob("libnvrtc-builtins.so.*") if ".alt." not in f.name)
+    if not libs:
+        raise RuntimeError(
+            "libnvrtc-builtins.so not found in the installed nvidia-cuda-nvrtc package; "
+            "the CUDA build would fail every runtime-compiled kernel"
+        )
+    args = []
+    for lib in libs:
+        args.extend(["--add-binary", f"{lib}{os.pathsep}."])
+    return args
+
+
+def build_server(cuda=False, rocm=False):
     """Build Python server as standalone binary.
 
     Args:
         cuda: If True, build with CUDA support and name the binary
               voicebox-server-cuda instead of voicebox-server.
+        rocm: If True, build with ROCm support and name the binary
+              voicebox-server-rocm instead of voicebox-server.
     """
+    if cuda and rocm:
+        raise ValueError("Cannot build with both CUDA and ROCm support")
+
     backend_dir = Path(__file__).parent
 
-    binary_name = "voicebox-server-cuda" if cuda else "voicebox-server"
+    if rocm:
+        binary_name = "voicebox-server-rocm"
+    elif cuda:
+        binary_name = "voicebox-server-cuda"
+    else:
+        binary_name = "voicebox-server"
 
     # PyInstaller arguments
-    # CUDA builds use --onedir so we can split the output into two archives:
+    # CUDA and ROCm builds use --onedir so we can split the output into two archives:
     #   1. Server core (~200-400MB) — versioned with the app
-    #   2. CUDA libs (~2GB) — versioned independently (only redownloaded on
-    #      CUDA toolkit / torch major version changes)
+    #   2. GPU libs (~2GB) — versioned independently (only redownloaded on
+    #      GPU toolkit / torch major version changes)
     # CPU builds remain --onefile for simplicity.
-    pack_mode = "--onedir" if cuda else "--onefile"
+    pack_mode = "--onedir" if (cuda or rocm) else "--onefile"
     args = [
         "server.py",  # Use server.py as entry point instead of main.py
         pack_mode,
@@ -111,6 +155,8 @@ def build_server(cuda=False):
             "--hidden-import",
             "backend.backends.qwen_custom_voice_backend",
             "--hidden-import",
+            "backend.backends.qwen_voice_design_backend",
+            "--hidden-import",
             "backend.utils.audio",
             "--hidden-import",
             "backend.utils.cache",
@@ -128,6 +174,15 @@ def build_server(cuda=False):
             "backend.services.versions",
             "--hidden-import",
             "pedalboard",
+            # Dubbing runtimes: onnxruntime (MIT) and python-stretch (MIT).
+            # Their native libraries are collected by pyi_hooks/hook-onnxruntime.py
+            # and pyi_hooks/hook-python_stretch.py.
+            "--hidden-import",
+            "onnxruntime",
+            "--copy-metadata",
+            "onnxruntime",
+            "--hidden-import",
+            "python_stretch",
             "--hidden-import",
             "chatterbox",
             "--hidden-import",
@@ -258,6 +313,63 @@ def build_server(cuda=False):
             "torchaudio",
             "--collect-submodules",
             "tada",
+            # OmniVoice — diffusion LM TTS, 600+ languages.
+            "--hidden-import",
+            "backend.backends.omnivoice_backend",
+            # The Higgs Audio V2 codec is vendored from transformers 5.x (we are
+            # capped at 4.57.6). Both the shim and the vendored package are
+            # imported from inside a function, so name them explicitly.
+            "--hidden-import",
+            "backend.utils.transformers5_compat",
+            "--collect-submodules",
+            "backend.vendor",
+            "--hidden-import",
+            "omnivoice",
+            "--hidden-import",
+            "omnivoice.models.omnivoice",
+            "--hidden-import",
+            "omnivoice.utils.audio",
+            "--hidden-import",
+            "omnivoice.utils.text",
+            "--hidden-import",
+            "omnivoice.utils.voice_design",
+            "--hidden-import",
+            "omnivoice.utils.duration",
+            "--hidden-import",
+            "omnivoice.utils.lang_map",
+            # omnivoice/__init__.py calls importlib.metadata.version("omnivoice").
+            # It degrades to "0.0.0" without metadata, but ship it anyway.
+            "--copy-metadata",
+            "omnivoice",
+            # The vendored codec builds its two sub-models through
+            # AutoModel.from_config(), which transformers resolves at runtime —
+            # static analysis cannot see either of them. The parent package is
+            # not enough: the weights live in modeling_dac / modeling_hubert,
+            # which transformers itself imports lazily.
+            "--collect-submodules",
+            "transformers.models.dac",
+            "--collect-submodules",
+            "transformers.models.hubert",
+            # Reference-audio preprocessing (silence trimming) in
+            # omnivoice.utils.audio.
+            "--hidden-import",
+            "pydub",
+            # ZONOS3-Mini (experimental, behind VOICEBOX_EXPERIMENTAL_ENGINES).
+            # Its modelling code is vendored under backend/vendor/zonos3_mini
+            # (covered by the backend.vendor submodules above) and imported
+            # from inside a function. Ship its NOTICE and licence texts too:
+            # --collect-data can't resolve backend.* from backend_dir, so the
+            # files are added by relative path (see the runtime-hook note).
+            "--hidden-import",
+            "backend.backends.zonos3_backend",
+            "--add-data",
+            f"vendor/zonos3_mini/NOTICE{os.pathsep}backend/vendor/zonos3_mini",
+            "--add-data",
+            f"vendor/zonos3_mini/licenses{os.pathsep}backend/vendor/zonos3_mini/licenses",
+            # zyphra-textnorm: one Rust extension module, imported lazily by the
+            # vendored model to read numbers, dates and currencies aloud.
+            "--collect-all",
+            "zyphra_textnorm",
             # Kokoro 82M — lightweight TTS engine using misaki G2P
             # collect-all is required because transformers introspects .py source
             # files at runtime (e.g. _can_set_attn_implementation opens the class
@@ -293,6 +405,8 @@ def build_server(cuda=False):
             # must be collected or Japanese Kokoro voices crash at runtime.
             "--collect-all",
             "unidic_lite",
+            "--collect-all",
+            "pykakasi",
             "--hidden-import",
             "loguru",
             # MCP server — Streamable-HTTP endpoint and the 4 voicebox.* tools.
@@ -320,22 +434,85 @@ def build_server(cuda=False):
         ]
     )
 
-    # Add CUDA-specific hidden imports
-    if cuda:
-        logger.info("Building with CUDA support")
+    if sys.version_info >= (3, 13):
+        args.extend(["--hidden-import", "audioop"])
+
+    # Add CUDA/ROCm-specific hidden imports
+    if cuda or rocm:
+        variant = "ROCm" if rocm else "CUDA"
+        logger.info("Building with %s support", variant)
+        gpu_hidden = [
+            "--hidden-import",
+            "torch.cuda",
+        ]
+        # cudnn is NVIDIA-specific; ROCm uses MIOpen under the abstraction layer
+        if cuda:
+            gpu_hidden.extend(
+                [
+                    "--hidden-import",
+                    "torch.backends.cudnn",
+                ]
+            )
+        args.extend(gpu_hidden)
+        if cuda and platform.system() == "Linux":
+            args.extend(nvrtc_builtins_binaries())
+
+    if rocm and platform.system() == "Windows":
+        # Windows delivers the ROCm runtime as separate rocm_sdk wheels (there is
+        # no system ROCm install). On Linux the download.pytorch.org/whl/rocm
+        # torch wheels bundle the HIP/MIOpen/rocBLAS .so runtime inside
+        # torch/lib/ directly, so none of the rocm_sdk collection below applies —
+        # PyInstaller's torch hook picks those .so up automatically.
+        #
+        # rocm_sdk imports its backend packages dynamically via
+        # importlib.import_module(py_package_name), which PyInstaller's
+        # static analyzer cannot see. We must collect them explicitly —
+        # otherwise only the pure-python rocm_sdk wrapper ships and
+        # rocm_sdk.find_libraries crashes with UnboundLocalError at boot.
+        #
+        # The backend packages also contain the HIP/MIOpen/hipBLAS DLLs
+        # under bin/ (plus ~750 MB of tensile kernel files under
+        # bin/rocblas/library and bin/hipblaslt/library) — collect-all
+        # walks the tree recursively so both DLLs and kernel data are
+        # bundled. See rocm_sdk/_dist_info.py for the package mapping.
         args.extend(
             [
+                "--collect-all",
+                "rocm_sdk",
+                "--collect-all",
+                "_rocm_sdk_core",
+                "--collect-all",
+                "_rocm_sdk_libraries_custom",
+                "--collect-all",
+                "rocm_sdk_core",
+                "--collect-all",
+                "rocm_sdk_libraries_custom",
                 "--hidden-import",
-                "torch.cuda",
+                "_rocm_sdk_core",
                 "--hidden-import",
-                "torch.backends.cudnn",
+                "_rocm_sdk_libraries_custom",
+                "--hidden-import",
+                "rocm_sdk_core",
+                "--hidden-import",
+                "rocm_sdk_libraries_custom",
+                "--copy-metadata",
+                "rocm",
+                "--copy-metadata",
+                "rocm-sdk-core",
+                "--copy-metadata",
+                "rocm-sdk-libraries-custom",
+                # Repair rocm_sdk.find_libraries (masks UnboundLocalError
+                # with a readable ModuleNotFoundError on missing backends).
+                "--runtime-hook",
+                "pyi_rth_rocm_sdk.py",
             ]
         )
-    else:
-        # Exclude NVIDIA CUDA packages from CPU-only builds to keep binary small.
-        # When building from a venv with CUDA torch installed, PyInstaller would
-        # bundle ~3GB of NVIDIA shared libraries. We exclude both the Python
-        # modules and the binary DLLs.
+
+    # Exclude NVIDIA CUDA packages from non-CUDA builds to keep binary small.
+    # When building from a venv with CUDA torch installed, PyInstaller would
+    # bundle ~3GB of NVIDIA shared libraries. We exclude both the Python
+    # modules and the binary DLLs. This applies to CPU and ROCm builds.
+    if not cuda:
         nvidia_packages = [
             "nvidia",
             "nvidia.cublas",
@@ -354,8 +531,8 @@ def build_server(cuda=False):
         for pkg in nvidia_packages:
             args.extend(["--exclude-module", pkg])
 
-    # Add MLX-specific imports if building on Apple Silicon (never for CUDA builds)
-    if is_apple_silicon() and not cuda:
+    # Add MLX-specific imports if building on Apple Silicon (never for GPU builds)
+    if is_apple_silicon() and not cuda and not rocm:
         logger.info("Building for Apple Silicon - including MLX dependencies")
         args.extend(
             [
@@ -377,6 +554,8 @@ def build_server(cuda=False):
                 "mlx_lm",
                 "--hidden-import",
                 "backend.backends.qwen_llm_backend",
+                "--hidden-import",
+                "backend.backends.chatterbox_mlx_backend",
                 "--collect-submodules",
                 "mlx",
                 "--collect-submodules",
@@ -399,7 +578,7 @@ def build_server(cuda=False):
                 "mlx_lm",
             ]
         )
-    elif not cuda:
+    elif not cuda and not rocm:
         logger.info("Building for non-Apple Silicon platform - PyTorch only")
 
     dist_dir = str(backend_dir / "dist")
@@ -420,43 +599,128 @@ def build_server(cuda=False):
     os.chdir(backend_dir)
 
     # For CPU builds on Windows, ensure we're using CPU-only torch.
-    # If CUDA torch is installed (local dev), swap to CPU torch before building,
-    # then restore CUDA torch after. This prevents PyInstaller from bundling
-    # ~3GB of CUDA DLLs into the CPU binary.
-    restore_cuda = False
-    if not cuda and platform.system() == "Windows":
-        import subprocess
-
-        result = subprocess.run(
-            [sys.executable, "-c", "import torch; print(torch.version.cuda or '')"], capture_output=True, text=True
-        )
-        has_cuda_torch = bool(result.stdout.strip())
-        if has_cuda_torch:
-            logger.info("CUDA torch detected — installing CPU torch for CPU build...")
-            subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    "pip",
-                    "install",
-                    "torch",
-                    "torchvision",
-                    "torchaudio",
-                    "--index-url",
-                    "https://download.pytorch.org/whl/cpu",
-                    "--force-reinstall",
-                    "-q",
-                ],
-                check=True,
-            )
-            restore_cuda = True
-
-    # Run PyInstaller
+    # If CUDA or ROCm torch is installed (local dev), swap to CPU torch before
+    # building, then restore afterwards. This prevents PyInstaller from bundling
+    # GPU libraries into the CPU binary.
+    restore_torch = None
     try:
+        if not cuda and not rocm and platform.system() == "Windows":
+            import subprocess
+
+            cuda_result = subprocess.run(
+                [sys.executable, "-c", "import torch; print(torch.version.cuda or '')"], capture_output=True, text=True
+            )
+            rocm_result = subprocess.run(
+                [sys.executable, "-c", "import torch; print(torch.version.hip or '')"], capture_output=True, text=True
+            )
+
+            if cuda_result.stdout.strip():
+                restore_torch = "cuda"
+                logger.info("CUDA torch detected — installing CPU torch for CPU build...")
+                subprocess.run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "pip",
+                        "install",
+                        "torch",
+                        "torchvision",
+                        "torchaudio",
+                        "--index-url",
+                        "https://download.pytorch.org/whl/cpu",
+                        "--force-reinstall",
+                        "--no-deps",
+                        "-q",
+                    ],
+                    check=True,
+                )
+            elif rocm_result.stdout.strip():
+                restore_torch = "rocm"
+                logger.info("ROCm torch detected — installing CPU torch for CPU build...")
+                subprocess.run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "pip",
+                        "install",
+                        "torch",
+                        "torchvision",
+                        "torchaudio",
+                        "--index-url",
+                        "https://download.pytorch.org/whl/cpu",
+                        "--force-reinstall",
+                        "--no-deps",
+                        "-q",
+                    ],
+                    check=True,
+                )
+
+        # For ROCm builds on Windows, ensure ROCm torch is installed.
+        if rocm and platform.system() == "Windows":
+            import subprocess
+
+            if sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 12):
+                raise RuntimeError(
+                    "ROCm wheels are cp312-cp312-specific; "
+                    f"got {sys.implementation.name} {sys.version.split()[0]}. "
+                    "Use CPython 3.12 to build the ROCm binary."
+                )
+
+            result = subprocess.run(
+                [sys.executable, "-c", "import torch; print(torch.version.hip or '')"], capture_output=True, text=True
+            )
+            has_rocm_torch = bool(result.stdout.strip())
+            if not has_rocm_torch:
+                logger.info("ROCm torch not detected — installing ROCm torch for ROCm build...")
+
+                # Determine what to restore BEFORE overwriting the environment
+                cuda_result = subprocess.run(
+                    [sys.executable, "-c", "import torch; print(torch.version.cuda or '')"],
+                    capture_output=True,
+                    text=True,
+                )
+                if cuda_result.stdout.strip():
+                    restore_torch = "cuda"
+                else:
+                    restore_torch = "cpu"
+
+                # Now overwrite the environment safely
+                subprocess.run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "pip",
+                        "install",
+                        "https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/rocm_sdk_core-7.2.1-py3-none-win_amd64.whl",
+                        "https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/rocm_sdk_devel-7.2.1-py3-none-win_amd64.whl",
+                        "https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/rocm_sdk_libraries_custom-7.2.1-py3-none-win_amd64.whl",
+                        "https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/rocm-7.2.1.tar.gz",
+                        "--no-deps",
+                        "-q",
+                    ],
+                    check=True,
+                )
+                subprocess.run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "pip",
+                        "install",
+                        "https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/torch-2.9.1%2Brocm7.2.1-cp312-cp312-win_amd64.whl",
+                        "https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/torchaudio-2.9.1%2Brocm7.2.1-cp312-cp312-win_amd64.whl",
+                        "https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/torchvision-0.24.1%2Brocm7.2.1-cp312-cp312-win_amd64.whl",
+                        "--force-reinstall",
+                        "--no-deps",
+                        "-q",
+                    ],
+                    check=True,
+                )
+
+        # Run PyInstaller
         PyInstaller.__main__.run(args)
     finally:
-        # Restore CUDA torch if we swapped it out (even on build failure)
-        if restore_cuda:
+        # Restore torch if we swapped it out (even on build failure)
+        if restore_torch == "cuda":
             logger.info("Restoring CUDA torch...")
             import subprocess
 
@@ -472,10 +736,52 @@ def build_server(cuda=False):
                     "--index-url",
                     "https://download.pytorch.org/whl/cu128",
                     "--force-reinstall",
+                    "--no-deps",
                     "-q",
                 ],
                 check=True,
             )
+        elif restore_torch == "rocm":
+            logger.info("Restoring ROCm torch...")
+            import subprocess
+
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "pip",
+                    "install",
+                    "https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/torch-2.9.1%2Brocm7.2.1-cp312-cp312-win_amd64.whl",
+                    "https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/torchaudio-2.9.1%2Brocm7.2.1-cp312-cp312-win_amd64.whl",
+                    "https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/torchvision-0.24.1%2Brocm7.2.1-cp312-cp312-win_amd64.whl",
+                    "--force-reinstall",
+                    "--no-deps",
+                    "-q",
+                ],
+                check=True,
+            )
+        elif restore_torch == "cpu":
+            logger.info("Restoring CPU torch...")
+            import subprocess
+
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "pip",
+                    "install",
+                    "torch",
+                    "torchvision",
+                    "torchaudio",
+                    "--index-url",
+                    "https://download.pytorch.org/whl/cpu",
+                    "--force-reinstall",
+                    "--no-deps",
+                    "-q",
+                ],
+                check=True,
+            )
+
 
     logger.info("Binary built in %s", backend_dir / "dist" / binary_name)
 
@@ -578,6 +884,11 @@ if __name__ == "__main__":
         help="Build CUDA-enabled binary (voicebox-server-cuda)",
     )
     parser.add_argument(
+        "--rocm",
+        action="store_true",
+        help="Build ROCm-enabled binary (voicebox-server-rocm) for AMD GPUs",
+    )
+    parser.add_argument(
         "--shim",
         action="store_true",
         help="Build the voicebox-mcp stdio shim binary instead of the server",
@@ -586,4 +897,5 @@ if __name__ == "__main__":
     if cli_args.shim:
         build_shim()
     else:
-        build_server(cuda=cli_args.cuda)
+        build_server(cuda=cli_args.cuda, rocm=cli_args.rocm)
+

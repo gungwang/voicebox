@@ -5,10 +5,10 @@
 
 # Desktop-only (not needed in web container)
 tauri/
-landing/
 docs/
 mlx-test/
-scripts/
+scripts/*
+!scripts/rocm-entrypoint.sh
 
 # Dependencies & build artifacts (rebuilt in Docker)
 node_modules/

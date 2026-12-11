@@ -2,6 +2,7 @@
 Audio processing utilities.
 """
 
+import math
 import numpy as np
 import soundfile as sf
 import librosa
@@ -110,22 +111,61 @@ def save_audio(
         raise OSError(f"Failed to save audio to {path}: {e}") from e
 
 
+def has_tts_runaway(
+    audio: np.ndarray,
+    sample_rate: int = 24000,
+    frame_ms: int = 20,
+    silence_threshold_db: float = -40.0,
+    max_internal_silence_ms: int = 2000,
+) -> bool:
+    """Detect speech followed by a long silence and then more output.
+
+    This shape is a reliable signal that a TTS model missed EOS and resumed
+    with hallucinated speech or codec noise. Leading and trailing silence do
+    not count because they are not bounded by non-silent audio.
+    """
+    frame_len = int(sample_rate * frame_ms / 1000)
+    if frame_len == 0 or len(audio) < frame_len:
+        return False
+
+    n_frames = len(audio) // frame_len
+    threshold_linear = 10 ** (silence_threshold_db / 20)
+    max_silence_frames = int(max_internal_silence_ms / frame_ms)
+    seen_speech = False
+    consecutive_silence = 0
+
+    for i in range(n_frames):
+        frame = audio[i * frame_len : (i + 1) * frame_len]
+        is_speech = np.sqrt(np.mean(frame**2)) >= threshold_linear
+        if is_speech:
+            if seen_speech and consecutive_silence >= max_silence_frames:
+                return True
+            seen_speech = True
+            consecutive_silence = 0
+        elif seen_speech:
+            consecutive_silence += 1
+
+    return False
+
+
 def trim_tts_output(
     audio: np.ndarray,
     sample_rate: int = 24000,
     frame_ms: int = 20,
     silence_threshold_db: float = -40.0,
     min_silence_ms: int = 200,
-    max_internal_silence_ms: int = 1000,
+    max_internal_silence_ms: int | None = 1000,
     fade_ms: int = 30,
+    min_continuation_ms: int = 1500,
 ) -> np.ndarray:
     """
     Trim trailing silence and post-silence hallucination from TTS output.
 
     Chatterbox sometimes produces ``[speech][silence][hallucinated noise]``.
     This detects internal silence gaps longer than *max_internal_silence_ms*
-    and cuts the audio at that boundary, then trims trailing silence and
-    applies a short cosine fade-out.
+    and cuts the audio there only when less than *min_continuation_ms* of
+    speech remains. It then trims trailing silence and applies a short cosine
+    fade-out.
 
     Args:
         audio: Input audio array (mono float32)
@@ -133,8 +173,13 @@ def trim_tts_output(
         frame_ms: Frame size for RMS energy calculation
         silence_threshold_db: dB threshold below which a frame is silence
         min_silence_ms: Minimum trailing silence to keep
-        max_internal_silence_ms: Cut after any silence gap longer than this
+        max_internal_silence_ms: Minimum silence gap to consider for an
+            internal cut. The gap is kept when at least
+            ``min_continuation_ms`` of speech follows it. ``None`` disables
+            the internal cut and only trims the edges.
         fade_ms: Cosine fade-out duration in ms
+        min_continuation_ms: Minimum remaining speech duration required to
+            keep a long internal silence gap.
 
     Returns:
         Trimmed audio array
@@ -163,18 +208,29 @@ def trim_tts_output(
             break
 
     # Walk forward from first speech; cut at long internal silence gaps
-    max_silence_frames = int(max_internal_silence_ms / frame_ms)
-    consecutive_silence = 0
     cut_frame = n_frames
+    if max_internal_silence_ms is not None:
+        max_silence_frames = int(max_internal_silence_ms / frame_ms)
+        speech_suffix_frames = np.cumsum(is_speech[::-1])[::-1]
+        i = first_speech
+        while i < n_frames:
+            if is_speech[i]:
+                i += 1
+                continue
 
-    for i in range(first_speech, n_frames):
-        if is_speech[i]:
-            consecutive_silence = 0
-        else:
-            consecutive_silence += 1
-            if consecutive_silence >= max_silence_frames:
-                cut_frame = i - consecutive_silence + 1
-                break
+            silence_start = i
+            while i < n_frames and not is_speech[i]:
+                i += 1
+
+            if i - silence_start < max_silence_frames:
+                continue
+
+            speech_after_frames = speech_suffix_frames[i] if i < n_frames else 0
+            if speech_after_frames * frame_ms >= min_continuation_ms:
+                continue
+
+            cut_frame = silence_start
+            break
 
     # Trim trailing silence from the cut point
     min_silence_frames = int(min_silence_ms / frame_ms)
@@ -253,10 +309,27 @@ def preprocess_reference_audio(
         audio = trimmed
 
     peak = float(np.abs(audio).max())
+    rms = float(np.sqrt(np.mean(audio**2)))
     if peak > peak_target and peak > 0:
         audio = audio * (peak_target / peak)
+    elif 1e-4 < peak <= peak_target and 0 < rms < 0.05:
+        # Boost quiet hardware recordings (e.g. unboosted WASAPI Exclusive Mode
+        # 24-bit DMIC captures) toward -22 dBFS RMS without exceeding peak_target.
+        gain = min(0.08 / rms, peak_target / peak, 40.0)
+        if gain > 1.0:
+            audio = np.clip(audio * gain, -peak_target, peak_target)
 
     return audio
+
+
+REFERENCE_DURATION_TOLERANCE_SECONDS = 0.5
+"""Slack allowed above ``max_duration``.
+
+Container metadata, resampling and the frontend WebM-to-WAV conversion can
+make a clip trimmed or recorded to exactly the limit decode a few hundred
+milliseconds longer. Mirrors ``REFERENCE_AUDIO_TOLERANCE_SECONDS`` in
+``app/src/lib/utils/referenceAudio.ts``.
+"""
 
 
 def validate_reference_audio(
@@ -306,8 +379,13 @@ def validate_and_load_reference_audio(
 
         if duration < min_duration:
             return False, f"Audio too short (minimum {min_duration} seconds)", None, None
-        if duration > max_duration:
-            return False, f"Audio too long (maximum {max_duration} seconds)", None, None
+        if duration > max_duration + REFERENCE_DURATION_TOLERANCE_SECONDS:
+            return (
+                False,
+                f"Audio too long ({math.ceil(duration * 10 - 1e-9) / 10:.1f} s, maximum {max_duration:g} s)",
+                None,
+                None,
+            )
 
         rms = np.sqrt(np.mean(audio**2))
         if rms < min_rms:

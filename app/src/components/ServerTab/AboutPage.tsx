@@ -1,10 +1,10 @@
 import { ArrowUpRight } from 'lucide-react';
 import type { CSSProperties, ReactNode } from 'react';
 import { useEffect, useState } from 'react';
-import { Trans, useTranslation } from 'react-i18next';
+import { useTranslation } from 'react-i18next';
 import voiceboxLogo from '@/assets/voicebox-logo.png';
-import { SPONSORS } from '@/lib/sponsors';
 import { usePlatform } from '@/platform/PlatformContext';
+import { LegalNoticesDialog } from './LegalNoticesDialog';
 
 function FadeIn({ delay = 0, children }: { delay?: number; children: ReactNode }) {
   return (
@@ -21,6 +21,7 @@ export function AboutPage() {
   const { t } = useTranslation();
   const platform = usePlatform();
   const [version, setVersion] = useState('');
+  const [legalOpen, setLegalOpen] = useState(false);
 
   useEffect(() => {
     platform.metadata
@@ -65,16 +66,29 @@ export function AboutPage() {
           </FadeIn>
 
           <FadeIn delay={240}>
-            <div className="flex items-center gap-1.5 text-sm text-muted-foreground">
-              <span>{t('settings.about.createdBy')}</span>
-              <a
-                href="https://github.com/jamiepine"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="text-accent hover:underline"
-              >
-                Jamie Pine
-              </a>
+            <div className="flex flex-col items-center gap-1 text-sm text-muted-foreground">
+              <div className="flex items-center gap-1.5">
+                <span>{t('settings.about.createdBy')}</span>
+                <a
+                  href="https://github.com/jamiepine"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-accent hover:underline"
+                >
+                  Jamie Pine
+                </a>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <span>{t('settings.about.builtWith')}</span>
+                <a
+                  href="https://capy.ai?utm_source=voicebox&utm_medium=app-about&utm_campaign=built-with-capy"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-accent hover:underline"
+                >
+                  Capy
+                </a>
+              </div>
             </div>
           </FadeIn>
 
@@ -117,53 +131,18 @@ export function AboutPage() {
             </div>
           </FadeIn>
 
-          {SPONSORS.length > 0 && (
-            <FadeIn delay={400}>
-              <div className="pt-4 flex flex-col items-center gap-3">
-                <p className="text-[10px] font-semibold uppercase tracking-[0.22em] text-muted-foreground/60">
-                  Sponsored by
-                </p>
-                <div className="flex flex-wrap items-center justify-center gap-3">
-                  {SPONSORS.map((sponsor) => (
-                    <a
-                      key={sponsor.name}
-                      href={sponsor.url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      aria-label={sponsor.name}
-                      className="group flex h-12 min-w-[120px] items-center justify-center rounded-lg border border-border/60 bg-card/50 px-4 transition-colors hover:bg-muted/50"
-                    >
-                      <img
-                        src={sponsor.logoSrc}
-                        alt={sponsor.logoAlt ?? sponsor.name}
-                        className={`h-5 w-auto max-w-[100px] object-contain opacity-80 transition-opacity group-hover:opacity-100 ${
-                          sponsor.invertOnDark ? 'dark:brightness-0 dark:invert' : ''
-                        }`}
-                      />
-                    </a>
-                  ))}
-                </div>
-              </div>
-            </FadeIn>
-          )}
-
           <FadeIn delay={480}>
             <p className="text-xs text-muted-foreground/40 pt-4">
-              <Trans
-                i18nKey="settings.about.license"
-                components={{
-                  link: (
-                    // biome-ignore lint/a11y/useAnchorContent: Trans fills content at runtime
-                    <a
-                      href="https://github.com/jamiepine/voicebox/blob/main/LICENSE"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="hover:text-muted-foreground/60 transition-colors"
-                    />
-                  ),
-                }}
-              />
+              {t('settings.about.licenseNotice')}{' '}
+              <button
+                type="button"
+                onClick={() => setLegalOpen(true)}
+                className="underline hover:text-muted-foreground/60 transition-colors"
+              >
+                {t('settings.about.legal.open')}
+              </button>
             </p>
+            <LegalNoticesDialog open={legalOpen} onOpenChange={setLegalOpen} />
           </FadeIn>
         </div>
       </div>

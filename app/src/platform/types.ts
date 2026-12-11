@@ -8,10 +8,28 @@ export interface FileFilter {
   extensions: string[];
 }
 
+export type AppFolder = 'generations' | 'captures' | 'models';
+
+export type FileDropEvent =
+  | { type: 'hover' }
+  | { type: 'leave' }
+  | { type: 'drop'; paths: string[] };
+
 export interface PlatformFilesystem {
-  saveFile(filename: string, blob: Blob, filters?: FileFilter[]): Promise<void>;
-  openPath(path: string): Promise<void>;
+  /** Save dialog, then write. A Response from ``contents`` is streamed to disk on desktop, so large files never sit in memory. */
+  saveFile(
+    filename: string,
+    contents: Blob | (() => Promise<Blob | Response>),
+    filters?: FileFilter[],
+  ): Promise<string | null>;
+  openAppFolder(folder: AppFolder): Promise<void>;
   pickDirectory(title: string): Promise<string | null>;
+  /** Native open dialog for one file; returns its path, or null when cancelled or unsupported. */
+  pickFile(title: string, filters?: FileFilter[]): Promise<string | null>;
+  /** Native save dialog; returns the chosen path without writing, or null when cancelled or unsupported. */
+  pickSavePath(defaultName: string, filters?: FileFilter[]): Promise<string | null>;
+  /** Files dropped on the window as native paths. Browsers deliver drops as DOM events instead. */
+  subscribeToFileDrops(callback: (event: FileDropEvent) => void): () => void;
 }
 
 export interface UpdateStatus {
@@ -60,6 +78,7 @@ export interface PlatformLifecycle {
   stopServer(): Promise<void>;
   restartServer(modelsDir?: string | null): Promise<string>;
   setKeepServerRunning(keep: boolean): Promise<void>;
+  setBackendOverride(backend?: string | null): Promise<void>;
   setupWindowCloseHandler(): Promise<void>;
   subscribeToServerLogs(callback: (entry: ServerLogEntry) => void): () => void;
   onServerReady?: () => void;

@@ -3,9 +3,13 @@
 import asyncio
 import logging
 import os
+import subprocess
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
+
+from .utils.platform_detect import hsa_gfx_override, rocminfo_gpu_archs
+from .utils.redact import install_log_redaction
 
 
 class ColoredFormatter(logging.Formatter):
@@ -33,38 +37,67 @@ logging.basicConfig(
     level=logging.INFO,
     handlers=[handler],
 )
+install_log_redaction()
 
 logger = logging.getLogger(__name__)
 
-# AMD GPU environment variables must be set before torch import
+# An empty HSA_OVERRIDE_GFX_VERSION poisons the ROCm HSA runtime. It is
+# treated as "force-empty" and no GPU is detected, even natively supported
+# ones (e.g. gfx1201 / RX 9070 on ROCm 7.2). docker-compose can't
+# conditionally omit an env var, so we clean it up here before torch loads.
 if not os.environ.get("HSA_OVERRIDE_GFX_VERSION"):
-    os.environ["HSA_OVERRIDE_GFX_VERSION"] = "10.3.0"
+    os.environ.pop("HSA_OVERRIDE_GFX_VERSION", None)
+
+# AMD GPU environment variables must be set before torch import.
+# Only RDNA 2 parts without their own kernels need HSA_OVERRIDE_GFX_VERSION;
+# see hsa_gfx_override for when it would break another GPU instead.
+if not os.environ.get("HSA_OVERRIDE_GFX_VERSION") and Path("/dev/kfd").exists():
+    try:
+        result = subprocess.run(
+            ["rocminfo"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if result.returncode == 0:
+            gfx_versions = rocminfo_gpu_archs(result.stdout)
+            if gfx_versions:
+                override = hsa_gfx_override(gfx_versions)
+                if override:
+                    os.environ["HSA_OVERRIDE_GFX_VERSION"] = override
+                    logger.info(
+                        "AMD GPU detected, setting HSA_OVERRIDE_GFX_VERSION=%s for compatibility. All GPUs: %s",
+                        override,
+                        ", ".join(gfx_versions),
+                    )
+                else:
+                    logger.info(
+                        "AMD GPU detected, not setting HSA_OVERRIDE_GFX_VERSION. All GPUs: %s",
+                        ", ".join(gfx_versions),
+                    )
+    except (FileNotFoundError, subprocess.TimeoutExpired, Exception) as e:
+        logger.info(
+            "Could not detect AMD GPU via rocminfo, skipping automatic HSA_OVERRIDE_GFX_VERSION configuration: %s",
+            e,
+        )
 if not os.environ.get("MIOPEN_LOG_LEVEL"):
     os.environ["MIOPEN_LOG_LEVEL"] = "4"
 
 import torch
 from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
-from urllib.parse import quote
 
 from . import __version__, config, database
 from .services import tts, transcribe, llm
 from .database import get_db
 from .utils.platform_detect import get_backend_type
 from .utils.progress import get_progress_manager
+from .utils.request_guard import configure_request_security
+from .utils.upload import BodyLimitMiddleware
+
+# Re-exported for backwards compatibility with callers importing it from here.
+from .utils.http import safe_content_disposition as safe_content_disposition
 from .services.task_queue import create_background_task, init_queue
 from .routes import register_routers
-
-
-def safe_content_disposition(disposition_type: str, filename: str) -> str:
-    """Build a Content-Disposition header safe for non-ASCII filenames.
-
-    Uses RFC 5987 ``filename*`` parameter so browsers can decode UTF-8
-    filenames while the ``filename`` fallback stays ASCII-only.
-    """
-    ascii_name = "".join(c for c in filename if c.isascii() and (c.isalnum() or c in " -_.")).strip() or "download"
-    utf8_name = quote(filename, safe="")
-    return f"{disposition_type}; filename=\"{ascii_name}\"; filename*=UTF-8''{utf8_name}"
 
 
 def create_app() -> FastAPI:
@@ -104,7 +137,8 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
 
-    _configure_cors(application)
+    application.add_middleware(BodyLimitMiddleware, paths=frozenset({"/transcribe", "/captures"}))
+    configure_request_security(application)
     application.add_middleware(ClientIdMiddleware)
     register_routers(application)
     application.mount("/mcp", mcp_app)
@@ -114,30 +148,7 @@ def create_app() -> FastAPI:
     return application
 
 
-def _configure_cors(application: FastAPI) -> None:
-    """Set up CORS middleware with local-first defaults."""
-    default_origins = [
-        "http://localhost:5173",  # Vite dev server
-        "http://127.0.0.1:5173",
-        "http://localhost:17493",
-        "http://127.0.0.1:17493",
-        "tauri://localhost",  # Tauri webview (macOS)
-        "https://tauri.localhost",  # Tauri webview (Windows/Linux)
-        "http://tauri.localhost",  # Tauri webview (Windows, some builds)
-    ]
-    env_origins = os.environ.get("VOICEBOX_CORS_ORIGINS", "")
-    all_origins = default_origins + [o.strip() for o in env_origins.split(",") if o.strip()]
-
-    application.add_middleware(
-        CORSMiddleware,
-        allow_origins=all_origins,
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
-
-
-def _mount_frontend(application: FastAPI) -> None:
+def _mount_frontend(application: FastAPI, frontend_dir: Path | None = None) -> None:
     """Serve the built web frontend when present (Docker / web deployment).
 
     The Dockerfile copies the Vite build output to ``/app/frontend/``.  When
@@ -145,10 +156,11 @@ def _mount_frontend(application: FastAPI) -> None:
     the React SPA handles client-side routing.  In dev or API-only mode the
     directory is absent and this function is a no-op.
     """
-    frontend_dir = Path(__file__).resolve().parent.parent / "frontend"
+    frontend_dir = frontend_dir or Path(__file__).resolve().parent.parent / "frontend"
     if not frontend_dir.is_dir():
         return
 
+    from fastapi import HTTPException, Request
     from fastapi.staticfiles import StaticFiles
     from fastapi.responses import FileResponse
 
@@ -164,11 +176,15 @@ def _mount_frontend(application: FastAPI) -> None:
     # SPA catch-all: serve files if they exist, otherwise index.html for
     # client-side routes like /voices, /stories, /models, etc.
     @application.get("/{full_path:path}")
-    async def serve_spa(full_path: str):
+    async def serve_spa(full_path: str, request: Request):
         file_path = (frontend_dir / full_path).resolve()
         # Guard against path traversal — only serve files inside frontend_dir
         if full_path and file_path.is_file() and file_path.is_relative_to(frontend_dir):
             return FileResponse(file_path)
+        # Only a browser opening a page asks for HTML. An API client calling a
+        # path that isn't a route gets a 404, not the app's HTML with a 200.
+        if "text/html" not in request.headers.get("accept", ""):
+            raise HTTPException(status_code=404, detail="Not Found")
         return FileResponse(frontend_dir / "index.html", media_type="text/html")
 
     logger.info("Frontend: serving SPA from %s", frontend_dir)
@@ -196,15 +212,14 @@ def _get_gpu_status() -> str:
         return "Metal (Apple Silicon via MLX)"
 
     # Intel XPU (Arc / Data Center)
-    try:
-        if hasattr(torch, "xpu") and torch.xpu.is_available():
-            try:
-                xpu_name = torch.xpu.get_device_name(0)
-            except Exception:
-                xpu_name = "Intel GPU"
-            return f"XPU ({xpu_name})"
-    except Exception:
-        pass
+    from .utils.platform_detect import xpu_available
+
+    if xpu_available():
+        try:
+            xpu_name = torch.xpu.get_device_name(0)
+        except Exception:
+            xpu_name = "Intel GPU"
+        return f"XPU ({xpu_name})"
 
     return "None (CPU only)"
 
@@ -231,6 +246,10 @@ async def _run_startup(application: FastAPI) -> None:
     logger.info("Data directory: %s", config.get_data_dir())
 
     init_queue()
+
+    from .services.dub import jobs as dub_jobs, pipeline as dub_pipeline  # noqa: F401
+
+    dub_jobs.init()
 
     # Mark stale "generating" records as failed -- leftovers from a killed process
     from sqlalchemy import text as sa_text
@@ -260,6 +279,20 @@ async def _run_startup(application: FastAPI) -> None:
     finally:
         db.close()
 
+    # Seed the LLM backend dispatch from the persisted capture settings so
+    # the very first refinement / personality call after startup honours a
+    # user-configured custom OpenAI-compatible endpoint without needing a
+    # settings-write to flip the module state first.
+    db = next(get_db())
+    try:
+        from .services.settings import bootstrap_llm_backend_config
+
+        bootstrap_llm_backend_config(db)
+    except Exception as e:
+        logger.warning("Could not bootstrap custom LLM config: %s", e)
+    finally:
+        db.close()
+
     backend_type = get_backend_type()
     logger.info("Backend: %s", backend_type.upper())
     logger.info("GPU: %s", _get_gpu_status())
@@ -270,9 +303,23 @@ async def _run_startup(application: FastAPI) -> None:
     if not _compatible:
         logger.warning("GPU COMPATIBILITY: %s", _cuda_warning)
 
+    from .services import accelerator
+    from .services import settings as settings_service
+
+    db = next(get_db())
+    try:
+        accelerator.set_settings_preference(settings_service.get_generation_settings(db).device_preference)
+    except Exception as e:
+        logger.warning("Could not read device preference: %s", e)
+    finally:
+        db.close()
+    accelerator.start_background_self_test()
+
     from .services.cuda import check_and_update_cuda_binary
+    from .services.rocm import check_and_update_rocm_binary
 
     create_background_task(check_and_update_cuda_binary())
+    create_background_task(check_and_update_rocm_binary())
 
     try:
         progress_manager = get_progress_manager()

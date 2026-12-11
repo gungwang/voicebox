@@ -3,7 +3,7 @@ Task tracking for active downloads and generations.
 """
 
 from typing import Optional, Dict, List
-from datetime import datetime
+from datetime import UTC, datetime
 from dataclasses import dataclass, field
 
 
@@ -12,7 +12,7 @@ class DownloadTask:
     """Represents an active download task."""
     model_name: str
     status: str = "downloading"  # downloading, extracting, complete, error
-    started_at: datetime = field(default_factory=datetime.utcnow)
+    started_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     error: Optional[str] = None
 
 
@@ -22,7 +22,7 @@ class GenerationTask:
     task_id: str
     profile_id: str
     text_preview: str  # First 50 chars of text
-    started_at: datetime = field(default_factory=datetime.utcnow)
+    started_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
 
 class TaskManager:
@@ -67,6 +67,19 @@ class TaskManager:
     def get_active_downloads(self) -> List[DownloadTask]:
         """Get all active downloads."""
         return list(self._active_downloads.values())
+
+    def get_pending_downloads(self) -> List[DownloadTask]:
+        """Get downloads that are still in flight.
+
+        Excludes errored tasks, which stay in the active list so the
+        error/retry UI can show them but must not be reported as
+        "downloading" by /models/status.
+        """
+        return [
+            task
+            for task in self._active_downloads.values()
+            if task.status in ("downloading", "extracting")
+        ]
     
     def get_active_generations(self) -> List[GenerationTask]:
         """Get all active generations."""

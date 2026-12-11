@@ -1,8 +1,9 @@
 """Voicebox MCP tool implementations.
 
-Thin wrappers over existing services/routes. Tools are registered with dotted
-names (``voicebox.speak`` etc.) so they look natural in agent logs —
-the Python function name stays snake_case.
+Thin wrappers over existing services/routes. Tools are registered with
+underscore-separated names (``voicebox_speak`` etc.): MCP clients such as
+Claude Desktop validate tool names against ``^[a-zA-Z0-9_-]{1,64}$`` and
+reject the whole tool list if any name contains a dot (#790).
 """
 
 from __future__ import annotations
@@ -12,7 +13,7 @@ import base64 as b64
 import logging
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastmcp import FastMCP
 
@@ -20,6 +21,8 @@ from .. import models
 from ..database import get_db
 from ..services import captures as captures_service
 from ..services import profiles as profiles_service
+from ..utils.speakable import to_speakable
+from ..utils.transcript import render as render_transcript
 from . import events as mcp_events
 from .context import current_client_id, request_is_loopback
 from .resolve import resolve_profile
@@ -30,17 +33,20 @@ logger = logging.getLogger(__name__)
 # Absolute-path transcribes are bounded to keep a bad client from
 # asking us to ingest a 20 GB file.
 MAX_TRANSCRIBE_BYTES = 200 * 1024 * 1024  # 200 MB
+MCP_TRANSCRIBE_FORMATS = ("text", "json", "srt", "vtt")
 
 
 def register_tools(mcp: FastMCP) -> None:
     """Attach all Voicebox tools to the given FastMCP instance."""
 
     @mcp.tool(
-        name="voicebox.speak",
+        name="voicebox_speak",
         description=(
             "Speak text in a Voicebox voice profile. Returns a generation id "
             "the caller can poll at /generate/{id}/status. Audio plays on the "
-            "user's speakers and is saved to the Captures / History tab."
+            "user's speakers and is saved to the Captures / History tab. "
+            "Markdown (headings, emphasis, links, lists, code fences) is "
+            "converted to plain speech first."
         ),
     )
     async def voicebox_speak(
@@ -49,6 +55,7 @@ def register_tools(mcp: FastMCP) -> None:
         engine: str | None = None,
         personality: bool | None = None,
         language: str | None = None,
+        model_size: Literal["1.7B", "0.6B", "1B", "3B"] | None = None,
     ) -> dict[str, Any]:
         """Speak ``text`` in a voice profile.
 
@@ -61,8 +68,18 @@ def register_tools(mcp: FastMCP) -> None:
         LLM before TTS. When omitted, the per-client binding's
         ``default_personality`` flag decides; when that is unset, the
         default is plain TTS.
+
+        ``model_size`` selects a model variant for engines that ship more
+        than one — ``qwen`` and ``qwen_custom_voice`` accept "1.7B" (default)
+        or "0.6B"; ``tada`` accepts "1B" or "3B". Other engines ignore it.
+        Omit to use the engine default. Requesting a smaller variant (e.g.
+        "0.6B") is faster and avoids reloading a heavier model between calls.
         """
         from ..database.models import MCPClientBinding
+
+        speakable = to_speakable(text)
+        if not speakable:
+            raise ValueError("Nothing left to speak after removing markdown formatting.")
 
         db = next(get_db())
         try:
@@ -95,21 +112,24 @@ def register_tools(mcp: FastMCP) -> None:
             return await _speak(
                 profile_id=vp.id,
                 profile_name=vp.name,
-                text=text,
+                text=speakable,
                 engine=resolved_engine,
-                language=language,
+                language=language or vp.language,
                 personality=use_persona,
+                model_size=model_size,
                 db=db,
             )
         finally:
             db.close()
 
     @mcp.tool(
-        name="voicebox.transcribe",
+        name="voicebox_transcribe",
         description=(
             "Transcribe an audio clip to text using Voicebox's local Whisper. "
             "Pass exactly one of `audio_base64` (bytes as base64) or "
-            "`audio_path` (absolute local file path — loopback callers only)."
+            "`audio_path` (absolute local file path — loopback callers only). "
+            "`format` is `text` (default), `json` (adds timed `segments`), "
+            "`srt` or `vtt` (adds the subtitle file as `subtitles`)."
         ),
     )
     async def voicebox_transcribe(
@@ -117,10 +137,15 @@ def register_tools(mcp: FastMCP) -> None:
         audio_path: str | None = None,
         language: str | None = None,
         model: str | None = None,
+        format: Literal["text", "json", "srt", "vtt"] = "text",  # noqa: A002
     ) -> dict[str, Any]:
         if bool(audio_base64) == bool(audio_path):
             raise ValueError(
                 "Pass exactly one of `audio_base64` or `audio_path`."
+            )
+        if format not in MCP_TRANSCRIBE_FORMATS:
+            raise ValueError(
+                f"Invalid format '{format}'. Must be one of: {', '.join(MCP_TRANSCRIBE_FORMATS)}."
             )
 
         # Absolute-path mode: validate and transcribe in place. Restricted
@@ -141,7 +166,7 @@ def register_tools(mcp: FastMCP) -> None:
                 raise ValueError(
                     f"File exceeds {MAX_TRANSCRIBE_BYTES // (1024 * 1024)} MB limit."
                 )
-            return await _transcribe_file(path, language, model)
+            return await _transcribe_file(path, language, model, format)
 
         # Base64 mode: decode into a temp file, transcribe, clean up.
         try:
@@ -158,12 +183,12 @@ def register_tools(mcp: FastMCP) -> None:
             tmp.write(raw)
             tmp_path = Path(tmp.name)
         try:
-            return await _transcribe_file(tmp_path, language, model)
+            return await _transcribe_file(tmp_path, language, model, format)
         finally:
             tmp_path.unlink(missing_ok=True)
 
     @mcp.tool(
-        name="voicebox.list_captures",
+        name="voicebox_list_captures",
         description=(
             "List recent voice captures (dictations, recordings, uploads) "
             "with their transcripts. Most-recent first."
@@ -191,10 +216,10 @@ def register_tools(mcp: FastMCP) -> None:
             db.close()
 
     @mcp.tool(
-        name="voicebox.list_profiles",
+        name="voicebox_list_profiles",
         description=(
             "List available voice profiles (both cloned voices and presets). "
-            "Use the returned `name` with voicebox.speak(profile=...)."
+            "Use the returned `name` with voicebox_speak(profile=...)."
         ),
     )
     async def voicebox_list_profiles() -> dict[str, Any]:
@@ -228,20 +253,25 @@ async def _speak(
     engine: str | None,
     language: str | None,
     personality: bool,
+    model_size: str | None = None,
     db,
 ) -> dict[str, Any]:
     """Delegate to POST /generate — the route handles personality-rewrite
     internally when ``personality=true`` and the profile has a prompt."""
     from ..routes.generations import generate_speech
 
+    # model_size=None is intentional: generate_speech normalizes it to the
+    # engine default (see routes/generations.py), so an omitted size behaves
+    # exactly like the REST /generate endpoint with no model_size in the body.
     req = models.GenerationRequest(
         profile_id=profile_id,
         text=text,
         language=language or "en",
         engine=engine,
         personality=personality,
+        model_size=model_size,
     )
-    generation = await generate_speech(req, db)
+    generation = await generate_speech(req, db, source="mcp")
     return _speak_response(generation, profile_name, source="mcp")
 
 
@@ -282,9 +312,9 @@ def _speak_response(
 
 
 async def _transcribe_file(
-    path: Path, language: str | None, model: str | None
+    path: Path, language: str | None, model: str | None, fmt: str = "text"
 ) -> dict[str, Any]:
-    from ..backends import WHISPER_HF_REPOS
+    from ..backends import WHISPER_HF_REPOS, load_stt_model
     from ..services import transcribe as transcribe_service
     from ..utils.audio import load_audio
 
@@ -308,10 +338,28 @@ async def _transcribe_file(
             "Voicebox → Settings → Models to download it first."
         )
 
-    text = await whisper.transcribe(str(path), language, model_size)
-    return {
-        "text": text,
+    await load_stt_model(whisper, model_size)
+    if fmt == "text":
+        text = await whisper.transcribe(str(path), language, model_size)
+        return {
+            "text": text,
+            "duration": duration,
+            "language": language,
+            "model": model_size,
+        }
+
+    transcript = await whisper.transcribe_timed(str(path), language, model_size)
+    transcript.duration = round(duration, 3)
+    result: dict[str, Any] = {
+        "text": transcript.text,
         "duration": duration,
-        "language": language,
+        "language": transcript.language or language,
         "model": model_size,
     }
+    if fmt == "json":
+        result["segments"] = [
+            seg.model_dump(exclude_none=True) for seg in transcript.segments
+        ]
+    else:
+        result["subtitles"] = render_transcript(transcript, fmt)
+    return result
