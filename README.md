@@ -470,6 +470,26 @@ just build          # Build CPU server binary + Tauri app
 just build-local    # (Windows) Build CPU + CUDA server binaries + Tauri app
 ```
 
+**Windows with Intel Arc:** Use the release desktop executable with the source
+backend, not the CPU/CUDA installer. Once the Python environment and Tauri
+sidecars are set up, run these from the repository root in PowerShell:
+
+```powershell
+.\backend\venv\Scripts\python.exe -c "import torch; assert torch.xpu.is_available(); print(torch.xpu.get_device_name(0))"
+bun install --frozen-lockfile
+bun run setup:dev
+Push-Location .\tauri
+bun run tauri build --no-bundle -- --locked
+Pop-Location
+.\scripts\start-windows-xpu.ps1
+```
+
+If the Python check fails, install the matching `torch`, `torchvision`, and
+`torchaudio` builds from the [PyTorch XPU index](https://download.pytorch.org/whl/xpu)
+in `backend\venv` and check that your Intel graphics driver is current. The
+launcher waits for the XPU self-test to pass before opening the desktop app.
+This is a local build and still needs the checkout and Python environment.
+
 ### Adding New Voice Models
 
 The multi-engine architecture makes adding new TTS engines straightforward. A [step-by-step guide](docs/content/docs/developer/tts-engines.mdx) covers the full process: dependency research, backend protocol implementation, frontend wiring, and PyInstaller bundling.
